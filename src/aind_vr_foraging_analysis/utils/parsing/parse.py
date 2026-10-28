@@ -183,10 +183,10 @@ class ContinuousData:
             self.lick_onset, self.lick_offset = self.lick_onset_loading()
             self.give_reward, self.pulse_duration = self.water_valve_loading()
             # self.succesful_wait = self.succesfull_wait_loading()
-            self.sniff_data_loading()
+            # self.sniff_data_loading()
             self.position_loading()
             # self.odor_triggers = odor_data_harp_olfactometer(self.data)
-            self.odor_triggers_simple_loading()
+            # self.odor_triggers_simple_loading()
 
     def position_loading(self):
         position = self.data['operation_control'].streams.CurrentPosition.data
@@ -203,7 +203,6 @@ class ContinuousData:
     
     def encoder_loading(self, parser: str = "filter"):
         ## Load data from encoder efficiently
-        print(self.current_version)
         if self.current_version >= Version("1.0.0rc1"):
             self.data["harp_treadmill"].streams.SensorData.load_from_file()
             sensor_data = self.data["harp_treadmill"].streams.SensorData.data
@@ -1238,7 +1237,6 @@ def parse_dataframe(data: dict) -> pd.DataFrame:
     # version = Version(data["config"].streams.tasklogic_input.data["version"])
     # print(f"Parsing data from version {version}")
     
-    print(data)
     data["software_events"].streams.ActiveSite.load_from_file()
     active_site_temp = data["software_events"].streams.ActiveSite.data
 
@@ -1450,7 +1448,9 @@ def parse_dataframe(data: dict) -> pd.DataFrame:
                 merged_gs[f"{col}_global"]
             )
         print('Merged reward sites with GlobalPatchState stream')
+        
     else:
+        print('GlobalPatchState stream not found, using else streams')
         # Add the reward characteristics columns
         patch_stats = pd.DataFrame()
         patch_stats.index = data['software_events'].streams.PatchRewardProbability.data.index
@@ -1459,6 +1459,7 @@ def parse_dataframe(data: dict) -> pd.DataFrame:
         patch_stats['reward_probability'] = data['software_events'].streams.PatchRewardProbability.data['data'].values
         patch_stats['reward_probability'] = patch_stats['reward_probability'].round(3)
 
+        ## Filter out patch stats that are too close together in time due to a bug in the acquisition code.
         patch_stats['real_diff'] = patch_stats.index.to_series().diff().shift(-1).fillna(5)
         patch_stats = patch_stats[patch_stats.real_diff >= 0.05]
         patch_stats.drop(columns=['real_diff'], inplace=True)
@@ -1466,7 +1467,7 @@ def parse_dataframe(data: dict) -> pd.DataFrame:
         # Make sure both DataFrames are sorted by index
         reward_sites = reward_sites.sort_index()
         patch_stats = patch_stats.sort_index()
-
+        
         # Perform merge_asof on the index
         merged = pd.merge_asof(
             reward_sites,
@@ -1488,31 +1489,29 @@ def parse_dataframe(data: dict) -> pd.DataFrame:
     #     all_epochs.loc[all_epochs.label == 'Gap', 'label'] = 'InterSite'
     
     
-    ### To-Do fix this segment
     ## Add blocks
-    # block = pd.json_normalize(data['software_events'].streams.Block.data['data'])
+    try:
+        if 'Block' in data['software_events'].streams:
+            data['software_events'].streams.Block.load_from_file()
+            block_raw = data['software_events'].streams.Block.data
+            if len(block_raw) > 0:
+                block = pd.json_normalize(block_raw['data'])
+                block.index = block_raw.index
+                block['block'] = range(len(block))
+                all_epochs = pd.merge_asof(
+                    all_epochs.sort_index(),
+                    block[['block']].sort_index(),
+                    left_index=True,
+                    right_index=True,
+                    direction='backward'
+                )
+            else:
+                all_epochs['block'] = 0
+        else:
+            all_epochs['block'] = 0
+    except (KeyError, AttributeError):
+        all_epochs['block'] = 0
 
-    # block.index = data['software_events'].streams.Block.data.index
-    # block.reset_index(inplace=True)
-    # block['block'] = range(len(block))
-
-    # # Sort both by their time column (required for merge_asof)
-    # block_df = block.sort_values('Seconds')
-    # all_epochs = all_epochs.sort_values('start_time')
-
-    # # Merge: each row in other_df gets the set_number of the last patches_df row
-    # # whose timestamp is <= other_df's timestamp
-    # all_epochs = pd.merge_asof(
-    #     all_epochs,
-    #     block_df[['Seconds', 'block']],
-    #     left_on='start_time',
-    #     right_on='Seconds',
-    #     direction='backward'  # assigns set from the most recent preceding patch onset
-    # )
-    
-    # all_epochs.rename(columns={'Seconds': 'block_seconds'}, inplace=True)
-    # all_epochs.drop(columns=['block_seconds'], inplace=True)
-    
     return all_epochs
 
 ## ------------------------------------------------------------------------- ##
