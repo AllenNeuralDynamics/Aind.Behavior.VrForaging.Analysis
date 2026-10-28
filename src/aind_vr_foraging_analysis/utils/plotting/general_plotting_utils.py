@@ -1268,20 +1268,23 @@ def raster_with_velocity(
         print('Not enough patches to plot raster with velocity')
         return
     
-    trial_summary = trial_collection(test_df, stream_data.encoder_data, aligned='patch_onset', cropped_to_length='patch')
-    if len(trial_summary) == 0 or trial_summary['speed'].dropna().empty:
-        print('No velocity data available for this session')
-        return
+    if with_velocity:
+        trial_summary = trial_collection(test_df, stream_data.encoder_data, aligned='patch_onset', cropped_to_length='patch')
+        if len(trial_summary) == 0 or trial_summary['speed'].dropna().empty:
+            print('No velocity data available for this session')
+            return
     
-    lick_summary = trial_collection(test_df, stream_data.lick_onset, aligned='patch_onset', cropped_to_length='patch', taken_col='Channel0', continuous=False)
-    if len(lick_summary) == 0:
-        print('No lick data available for this session')
-        with_licks = False
+    if with_licks:
+        lick_summary = trial_collection(test_df, stream_data.lick_onset, aligned='patch_onset', cropped_to_length='patch', taken_col='Channel0', continuous=False)
+        if len(lick_summary) == 0:
+            print('No lick data available for this session')
+            with_licks = False
 
-    odor_summary = trial_collection(test_df, stream_data.odor_triggers, aligned='patch_onset', cropped_to_length='patch', taken_col='odor', continuous=False)
-    if len(odor_summary) == 0:
-        print('No odor triggers')
-        with_odor_triggers = False
+    if with_odor_triggers:
+        odor_summary = trial_collection(test_df, stream_data.odor_triggers, aligned='patch_onset', cropped_to_length='patch', taken_col='odor', continuous=False)
+        if len(odor_summary) == 0:
+            print('No odor triggers')
+            with_odor_triggers = False
         
     n_patches = active_site.patch_number.nunique()
     n_max_stops = active_site.site_number.max() + 1
