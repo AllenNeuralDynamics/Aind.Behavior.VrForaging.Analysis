@@ -1,10 +1,12 @@
 # %%
 from itertools import cycle
+import re
 import sys
 
 sys.path.append("../src/")
 
 import matplotlib.patches as mpatches
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 # Data processing toold
@@ -195,14 +197,279 @@ def speed_traces_epochs(
         plt.show()
         plt.close(fig)
 
+def metrics_across_sessions(
+    history: pd.DataFrame,
+    current_session: str = None,
+    mouse=None,
+    fig=None,
+    save=None,
+    axes=None,
+):
+    """One page with the metrics of a mouse across its sessions: one point per session, in date order, the session of the
+    report highlighted with a ring and the points colored by stage.
+    history: one row per session with the columns date, session_folder, stage, water_collected_ul, total_stops, rewarded_stops,
+        reward_rate, distance_m, intersite_peak_velocity, stopped_site_mean_velocity, total_patches_visited, disengaged_min,
+        session_duration_min.
+    current_session: session_folder of the session of the report.
+    fig: figure or subfigure to draw in; by default it makes its own page.
+    axes: optional 4x2 array of axes to draw in (to align them with other plots of the same page); fig is then that page.
+    Thin axes whatever seaborn context the notebook set (e.g. 'talk' makes them very thick)."""
+    thin = {"axes.linewidth": 0.8, "xtick.major.width": 0.8, "ytick.major.width": 0.8,
+            "xtick.major.size": 3, "ytick.major.size": 3, "lines.markeredgewidth": 0.8}
+    with plt.rc_context(thin):
+        own_fig = fig is None
+        if own_fig:
+            fig = plt.figure(figsize=(8.5, 11), layout="constrained")
+
+        history = history.copy()
+        if len(history) == 0:
+            fig.suptitle("No sessions to summarize")
+            if own_fig and save:
+                save.savefig(fig)
+                plt.close(fig)
+            return
+        history["date"] = pd.to_datetime(history["date"])
+        history = history.sort_values("date").reset_index(drop=True)
+
+        # (title, [(column, legend label, color)]); the first color is used for the single-series panels
+        dark, mid = "#444444", "#1b9e77"
+        panels = [
+            ("Water collected (ul)", [("water_collected_ul", None, dark)]),
+            ("Stops", [("total_stops", "all stops", dark), ("rewarded_stops", "rewarded", mid)]),
+            ("Rewarded stops (% of stops)", [("reward_rate", None, dark)]),
+            ("Distance travelled (m)", [("distance_m", None, dark)]),
+            ("Peak velocity in intersites (cm/s)", [("intersite_peak_velocity", None, dark)]),
+            ("Mean velocity on stops (cm/s)", [("stopped_site_mean_velocity", None, dark)]),
+            ("Patches visited (2+ sites)", [("total_patches_visited", None, dark)]),
+            ("Disengagement (min into session)", [("disengaged_min", "disengaged (= session length if never)", "#d95f02"), ("session_duration_min", "session length", "#b3b3b3")]),
+        ]
+
+        stages = list(dict.fromkeys(history["stage"].fillna("Unknown")))
+        stage_color = dict(zip(stages, plt.cm.tab10(np.arange(len(stages)) % 10)))
+        recorded_session = history["ecephys"].fillna(False).astype(bool) if "ecephys" in history.columns else pd.Series(False, index=history.index)
+        # first session on an ephys rig (name with "ephys") after sessions on other rigs: the vertical line goes just before it
+        move_date = None
+        if "rig" in history.columns:
+            on_ephys = history["rig"].astype(str).str.contains("ephys", case=False, na=False).values
+            first = np.argmax(on_ephys) if on_ephys.any() else None
+            if first:  # not None and not 0 (nothing before it to move from)
+                move_date = history["date"].iloc[first - 1] + (history["date"].iloc[first] - history["date"].iloc[first - 1]) / 2
+        tailguard_session = history["tailguard"].fillna(False).astype(bool) if "tailguard" in history.columns else pd.Series(False, index=history.index)
+        marker_of_session = pd.Series(np.where(recorded_session, "s", np.where(tailguard_session, "^", "o")), index=history.index)
+        point_colors = [stage_color[st] for st in history["stage"].fillna("Unknown")]
+        is_current = (history["session_folder"] == current_session).values if current_session is not None else np.zeros(len(history), bool)
+
+        if axes is None:
+            axes = fig.subplots(4, 2, sharex=True)
+        else:
+            axes = np.asarray(axes).reshape(4, 2)
+            for ax in axes.ravel()[:-1]:
+                ax.sharex(axes[-1, -1])
+            for ax in axes[:-1].ravel():  # only the bottom row shows the dates (label_outer would also hide the y values of the right column)
+                ax.tick_params(labelbottom=False)
+        thresholds = {"Water collected (ul)": [(750, dark)], "Stops": [(300, dark), (150, mid)],
+                      "Rewarded stops (% of stops)": [(35, dark), (60, dark)], "Distance travelled (m)": [(700, dark)],
+                      "Peak velocity in intersites (cm/s)": [(40, dark)], "Mean velocity on stops (cm/s)": [(8, dark)],
+                      "Patches visited (2+ sites)": [(30, dark), (150, dark)], "Disengagement (min into session)": [(45, "#d95f02")]}
+        criteria = {"Water collected (ul)": [("water_collected_ul", 750)],
+                    "Stops": [("total_stops", 300), ("rewarded_stops", 150)],
+                    "Rewarded stops (% of stops)": [("reward_rate", 35), ("reward_rate", 60, "below")], "Distance travelled (m)": [("distance_m", 700)],
+                    "Peak velocity in intersites (cm/s)": [("intersite_peak_velocity", 40)],
+                    "Mean velocity on stops (cm/s)": [("stopped_site_mean_velocity", 8, "below")],
+                    "Patches visited (2+ sites)": [("total_patches_visited", 30), ("total_patches_visited", 150, "below")],
+                    "Disengagement (min into session)": [("disengaged_min", 45)]}
+        ylims = {"Water collected (ul)": (500, 1500), "Stops": (0, 600), "Rewarded stops (% of stops)": (30, 100),
+                 "Distance travelled (m)": (0, 1500), "Peak velocity in intersites (cm/s)": (0, 70),
+                 "Mean velocity on stops (cm/s)": (0, 15), "Patches visited (2+ sites)": (0, 150),
+                 "Disengagement (min into session)": (0, 70)}
+        for ax, (title, series) in zip(axes.ravel(), panels):
+            for column, label, color in series:
+                if column not in history.columns:
+                    continue
+                y = pd.to_numeric(history[column], errors="coerce")
+                if column == "disengaged_min" and "session_duration_min" in history.columns:
+                    y = y.fillna(pd.to_numeric(history["session_duration_min"], errors="coerce"))  # never disengaged: at the session length
+                ax.plot(history["date"], y, color=color if label else "#999999", linewidth=1, alpha=0.8, zorder=1, label=label)
+                # circles; squares: sessions with an ecephys recording; triangles: tailguard in the notes (squares win if both)
+                for marker in ("o", "s", "^"):
+                    pick = (marker_of_session == marker).values
+                    if not pick.any():
+                        continue
+                    colors_here = [c for c, keep in zip(point_colors, pick) if keep] if len(series) == 1 else color
+                    ax.scatter(history["date"][pick], y[pick], c=colors_here, s=28 if marker == "o" else 34, marker=marker, zorder=2, edgecolor="none")
+                    ring = pick & np.asarray(is_current)
+                    if ring.any():
+                        ax.scatter(history["date"][ring], y[ring], s=150, marker=marker, facecolor="none", edgecolor="black", linewidth=1.6, zorder=3)
+            ax.set_title(title, loc="left", fontsize=10)
+            if move_date is not None:
+                ax.axvline(move_date, color="#333333", linestyle=":", linewidth=1.2, zorder=0)
+            for spine in ax.spines.values():
+                spine.set_linewidth(0.5)
+            ax.tick_params(width=0.5, length=2.5)
+            ax.set_ylim(*ylims[title])
+            for level, line_color in thresholds.get(title, []):  # reference levels
+                ax.axhline(level, color=line_color, linestyle="--", linewidth=1, alpha=0.7, zorder=0)
+            if title in criteria:  # green tick: at least 7 of the last 10 sessions are graduation and meet every criterion of the panel
+                last = history.iloc[-10:]
+                met = last["stage"].eq("graduation")
+                for column, level, *direction in criteria[title]:
+                    values = pd.to_numeric(last[column], errors="coerce")
+                    if column == "disengaged_min" and "session_duration_min" in last.columns:
+                        values = values.fillna(pd.to_numeric(last["session_duration_min"], errors="coerce"))
+                    met &= (values <= level) if direction else (values >= level)  # "below": lower is better
+                if met.sum() >= 7:
+                    ax.plot([0.955, 0.968, 0.985], [0.90, 0.86, 0.96], transform=ax.transAxes, color="#2ca02c", linewidth=3, solid_capstyle="round", clip_on=False)
+            ax.tick_params(labelsize=8)
+            if any(label for _, label, _ in series):
+                ax.legend(fontsize=7, frameon=False, loc="best")
+        for ax in axes[-1]:
+            ax.tick_params(axis="x", rotation=45)
+            for tick in ax.get_xticklabels():
+                tick.set_ha("right")
+
+        handles = [Line2D([0], [0], marker="o", linestyle="None", color=stage_color[st], label=str(st), markersize=6) for st in stages]
+        if is_current.any():
+            handles.append(Line2D([0], [0], marker="o", linestyle="None", markerfacecolor="none", markeredgecolor="black", markersize=10, label="this session"))
+        if move_date is not None:
+            handles.append(Line2D([0], [0], color="#333333", linestyle=":", linewidth=1.2, label="moved to ephys rig"))
+        if tailguard_session.any():
+            handles.append(Line2D([0], [0], marker="^", linestyle="None", color="#666666", markersize=6, label="tailguard"))
+        if recorded_session.any():
+            handles.append(Line2D([0], [0], marker="s", linestyle="None", color="#666666", markersize=6, label="ecephys recording"))
+        fig.legend(handles=handles, loc="outside lower center", ncol=min(len(handles), 5), fontsize=8, frameon=False, title="Stage", title_fontsize=8)
+        fig.suptitle(f"Mouse {mouse}: metrics across sessions" if mouse is not None else "Metrics across sessions", fontsize=13)
+        sns.despine(fig=fig)
+
+        if own_fig and save:
+            save.savefig(fig)
+            plt.close(fig)
+
+
+def patch_type_history(
+    patch_history: pd.DataFrame,
+    current_session: str = None,
+    mouse=None,
+    n_sessions: int = 7,
+    stage: str = "graduation",
+    color_dict_label: dict = None,
+    fig=None,
+    save=None,
+    n_rows: int = None,
+    axes=None,
+):
+    """One page that compares the patch types over the last n_sessions sessions of one stage, as in the per-mouse report:
+    x is the patch type, every session is one dot per patch type joined by a thin line (this session ringed), and the thick
+    black line is the mean over the sessions. One panel per metric; the title of each panel has the paired t-test between
+    odor_60 and odor_90 when both patch types are there.
+    patch_history: one row per session and patch type with the columns session_folder, date, stage, patch_label,
+        preward_leaving (P(reward) at the last stop of the patch), mean_stops (stops per patch visited), patches_visited
+        (patches with at least one stop).
+    current_session: session_folder of the session of the report.
+    fig: figure or subfigure to draw in; by default it makes its own page."""
+    own_fig = fig is None
+    thin = {"axes.linewidth": 0.8, "xtick.major.width": 0.8, "ytick.major.width": 0.8,
+            "xtick.major.size": 3, "ytick.major.size": 3, "lines.markeredgewidth": 0.8,
+            "axes.labelsize": 10, "font.size": 10, "xtick.labelsize": 10, "ytick.labelsize": 9}
+    with plt.rc_context(thin):
+        if own_fig:
+            fig = plt.figure(figsize=(8.5, 11), layout="constrained")
+        data = patch_history.loc[patch_history["stage"] == stage].copy()
+        if len(data) == 0:
+            fig.suptitle(f"No {stage} sessions to summarize")
+            if own_fig and save:
+                save.savefig(fig)
+                plt.close(fig)
+            return
+        data["date"] = pd.to_datetime(data["date"])
+        sessions = data.groupby("session_folder")["date"].min().sort_values().iloc[-n_sessions:]
+        data = data.loc[data["session_folder"].isin(sessions.index)]
+        labels = order_patch_labels(data["patch_label"])
+        fallback = cycle(["#d95f02", "#1b9e77", "#7570b3", "#e7298a", "#66a61e", "#1e8ba6"])
+        colors = {label: (color_dict_label or {}).get(label) or next(fallback) for label in labels}
+        max_patches = max(data["patches_visited"].max(), 1)
+        dot_size = lambda n: 15 + 160 * n / max_patches  # as in the per-mouse report: the dot follows the patches behind it
+
+        # (title, column, whether the size of the dots follows the patches visited)
+        panels = [("P(reward) leaving", "preward_leaving", True, (0, 0.8)),
+                  ("Stops per patch", "mean_stops", True, (0, 20)),
+                  ("Patches visited", "patches_visited", False, (0, 50))]
+        # n_rows: grid rows of the figure, so the panels have the height of the panels next to them (the rows left over stay empty)
+        given_axes = axes is not None  # drawn in the axes of the page: no title of its own
+        if axes is None:
+            axes = fig.subplots(max(n_rows or 0, len(panels)), 1)
+            for empty in axes[len(panels):]:
+                empty.set_visible(False)
+            axes = axes[:len(panels)]
+        rng = np.random.default_rng(0)
+        for ax, (title, column, sized, ylim) in zip(axes, panels):
+            wide = data.pivot(index="session_folder", columns="patch_label", values=column).reindex(columns=labels)
+            sizes = data.pivot(index="session_folder", columns="patch_label", values="patches_visited").reindex(columns=labels)
+            for folder, values in wide.iterrows():
+                have = [i for i, label in enumerate(labels) if pd.notna(values[label])]
+                xs = np.array(have) + rng.uniform(-0.15, 0.15, len(have))
+                ys = [values[labels[i]] for i in have]
+                ax.plot(xs, ys, color="gray", linewidth=1, alpha=0.5, zorder=2)
+                ax.scatter(xs, ys, color=[colors[labels[i]] for i in have], edgecolor="k", linewidth=0.5, zorder=3,
+                           s=[dot_size(sizes.loc[folder, labels[i]]) if sized else 40 for i in have])
+                if folder == current_session:
+                    ax.scatter(xs, ys, s=[(dot_size(sizes.loc[folder, labels[i]]) if sized else 40) + 120 for i in have],
+                               facecolor="none", edgecolor="black", linewidth=1.5, zorder=4)
+            ax.plot(range(len(labels)), wide.mean().values, color="black", linewidth=3, zorder=5)
+            ax.scatter(range(len(labels)), wide.mean().values, marker="D", s=90, color="white", edgecolor="black", linewidth=2, zorder=6)
+            ax.set_xticks(range(len(labels)))
+            ax.set_xticklabels(labels)
+            ax.set_xlim(-0.5, len(labels) - 0.5)
+            ax.set_ylabel(title, fontsize=8)
+            for spine in ax.spines.values():
+                spine.set_linewidth(0.5)
+            ax.tick_params(width=0.5, length=2.5)
+            ax.tick_params(labelsize=8)
+            ax.set_ylim(*ylim)
+            note = ""
+            if "odor_60" in wide and "odor_90" in wide:
+                pair = wide[["odor_60", "odor_90"]].dropna()
+                if len(pair) >= 3:
+                    from scipy import stats
+                    p_value = stats.ttest_rel(pair["odor_60"], pair["odor_90"]).pvalue
+                    stars = "***" if p_value < 0.001 else "**" if p_value < 0.01 else "*" if p_value < 0.05 else "n.s."
+                    higher = pair["odor_90"].mean() > pair["odor_60"].mean()
+                    # green tick: stops per patch must be significantly higher in 90 than in 60; the other two must not differ
+                    enough_stops = pair["odor_60"].mean() > 2 and pair["odor_90"].mean() > 2  # more than 2 stops on average in both
+                    if (p_value < 0.05 and higher and enough_stops) if column == "mean_stops" else p_value >= 0.05:
+                        ax.plot([0.88, 0.91, 0.97], [0.88, 0.82, 0.96], transform=ax.transAxes, color="#2ca02c", linewidth=3,
+                                solid_capstyle="round", clip_on=False)
+                    note = f'paired t-test 60 vs 90: p{"<0.001" if p_value < 0.001 else f"={p_value:.3f}"} {stars} (n={len(pair)})'
+                else:
+                    note = f"paired t-test 60 vs 90: n={len(pair)} (too few)"
+            ax.set_title(note.replace(": p", ":\np"), fontsize=8)
+        which = "all" if len(sessions) == 1 else f"last {len(sessions)}"
+        if given_axes:
+            axes[-1].set_xlabel("Patch type", fontsize=8)
+            axes[0].set_title(f"Last {len(sessions)} {stage} sessions\n" + axes[0].get_title(), fontsize=8)
+        else:
+            axes[-1].set_xlabel("Patch type   (a dot per session, ring: this session, black: mean over sessions)")
+        if not given_axes:
+          fig.suptitle(f"Mouse {mouse}: {which} {stage} sessions, engaged patches"
+                       if mouse is not None else f"{which.capitalize()} {stage} sessions, engaged patches", fontsize=11)
+        sns.despine(fig=fig)
+
+    if own_fig and save:
+        save.savefig(fig)
+        plt.close(fig)
+
+
 def segmented_raster_vertical(
     reward_sites: pd.DataFrame,
     color_dict_label: dict = None,
-    save=False
+    save=False,
+    show_disengagement: bool = True,
 ):
+    # show_disengagement: dashed line where the engaged part of the session ends (needs the 'engaged' column of reward_sites)
     import colorsys
 
     def get_base_label(label):
+        if re.fullmatch(r'odor_\d+', str(label)):  # odor_90 / odor_60 / odor_0 are different patches: keep the whole label
+            return label
         return label.split('_')[0] if '_' in str(label) else label
 
     def generate_fallback_colors(n):
@@ -344,6 +611,16 @@ def segmented_raster_vertical(
             change_index = reward_sites[reward_sites.block.diff() != 0]['patch_number'].values[1]
             ax1.axvline(change_index - 0.5, color='black', linestyle='--')
 
+    # Inferred disengagement: between the last engaged patch and the first patch of the disengaged streak
+    if show_disengagement and 'engaged' in reward_sites.columns:
+        engaged = reward_sites.groupby('patch_number')['engaged'].first().astype(bool)
+        if (~engaged).any():
+            engaged_patches = engaged.index[engaged]
+            disengaged_x = (engaged_patches.max() if len(engaged_patches) else engaged.index.min() - 1) + 0.5
+            ax1.axvline(disengaged_x, color='black', linestyle='--', linewidth=1.2)
+            ax1.text(disengaged_x, 1.0, ' inferred disengagement', transform=ax1.get_xaxis_transform(),
+                     ha='left', va='top', fontsize=9)
+
     ax1.set_ylim(-1, max(reward_sites.site_number) + 1)
 
     # --- Legend ---
@@ -440,6 +717,12 @@ def segmented_raster_vertical(
 
         if not is_reversal:
             ax.set_title(group_val, color=color_dict_label.get(get_base_label(group_val), 'grey'))
+
+        # Same line in the per-type panels, where the patches of the type are counted 1, 2, 3...
+        if show_disengagement and 'engaged' in selected_sites.columns:
+            patch_engaged = selected_sites.groupby('patch_number')['engaged'].first().astype(bool)
+            if (~patch_engaged).any():
+                ax.axvline(patch_engaged.sum() + 0.5, color='black', linestyle='--', linewidth=1.2)
 
         ax.set_xlim(-1, value + 2)
         ax.set_ylim(-0.5, reward_sites.site_number.max() + 1)
@@ -590,14 +873,47 @@ def speed_traces_efficient(
     patch: str = "all",
     window: tuple = (-1, 3),
     save=False,
+    color_dict_label: dict = None,
 ):
-    """Plots the speed traces for each stopping condition"""
+    """Plots the speed traces for each stopping condition.
+    Third row: stops on the first site of a patch vs stops on the other sites of the patch.
+    The thick black line in every plot is the median across trials (the colored lines on the right are mean +/- sd).
+    Last row: one plot per odor type (patch label) with the first site of every patch, stopped or not, only in the
+    engaged part of the session (trial_summary['engaged'], if the column exists).
+    color_dict_label: color of each patch label for the last row (orange, green, purple in order if missing).
+    In the last row the traces fade from the patch color (earliest patches) to grey (latest patches)."""
 
     if patch != "all":
         reward_sites = reward_sites.loc[reward_sites["patch_label"] == patch]
 
     colors = ["crimson", "darkgreen"]
-    fig, ax = plt.subplots(3, 3, figsize=(12, 12), sharex=True, sharey=True)
+
+    # First site of every patch in the engaged part of the session, one plot per odor type
+    first_sites = trial_summary.loc[trial_summary.site_number == 0]
+    if "engaged" in first_sites.columns:
+        first_sites = first_sites.loc[first_sites["engaged"].astype(bool)]
+    # The odor type is the patch label; traces without it (columns not kept by trial_collection) fall back to the odor label
+    type_col = next((c for c in ("patch_label", "odor_label") if c in first_sites.columns), None)
+    odor_types = order_patch_labels(first_sites[type_col]) if type_col else []
+    n_odor = max(len(odor_types), 1)
+
+    fig = plt.figure(figsize=(12, 15.5), layout="constrained")
+    outer = fig.add_gridspec(2, 1, height_ratios=[3, 1])
+    top_grid = outer[0].subgridspec(3, 3)
+    bottom_grid = outer[1].subgridspec(1, max(n_odor, 3))  # at least 3 columns: with fewer odors the plots keep the width of the columns above
+    ax = np.empty((3, 3), dtype=object)
+    for r in range(3):
+        for c in range(3):
+            ax[r][c] = fig.add_subplot(
+                top_grid[r, c],
+                sharex=None if (r, c) == (0, 0) else ax[0][0],
+                sharey=None if (r, c) == (0, 0) else ax[0][0],
+            )
+            ax[r][c].tick_params(labelbottom=(r == 2), labelleft=(c == 0))
+    fallback_colors = ["#d95f02", "#1b9e77", "#7570b3"]  # orange, green, purple
+    bottom_ax = [
+        fig.add_subplot(bottom_grid[0, k], sharex=ax[0][0], sharey=ax[0][0]) for k in range(n_odor)
+    ]
 
     for j in [0, 1, 2]:
         ax[j][0].set_ylabel("Velocity (cm/s)")
@@ -608,18 +924,19 @@ def speed_traces_efficient(
             ax[j][i].set_xlim(window)
 
             ax[j][i].hlines(
-                5, window[0], window[1], color="black", linewidth=1, linestyles=":"
+                8, window[0], window[1], color="black", linewidth=1, linestyles=":"
             )
             ax[j][i].fill_betweenx(
-                np.arange(-10, 80, 0.1), -2, 0, color="#808080", alpha=0.5, linewidth=0
+                np.arange(-10, 80, 0.1), -2, 0, color="#808080", alpha=0.2, linewidth=0
             )
 
-            ax[j][2].fill_betweenx(
-                np.arange(-10, 80, 0.1), -2, 0, color="#808080", alpha=0.5, linewidth=0
-            )
-            ax[j][2].hlines(
-                5, window[0], window[1], color="black", linewidth=1, linestyles=":"
-            )
+            if i == 0:  # the right-hand panel is shared by both loop passes: draw its shading and threshold once
+                ax[j][2].fill_betweenx(
+                    np.arange(-10, 80, 0.1), -2, 0, color="#808080", alpha=0.2, linewidth=0
+                )
+                ax[j][2].hlines(
+                    8, window[0], window[1], color="black", linewidth=1, linestyles=":"
+                )
 
     for collected_label in [0, 1]:
         for i, selected_trials in trial_summary.loc[
@@ -637,7 +954,7 @@ def speed_traces_efficient(
         selected_trials = (
             trial_summary.loc[trial_summary.is_choice == collected_label]
             .groupby("times")["speed"]
-            .mean()
+            .median()
             .reset_index()
         )
         ax[0][collected_label].plot(
@@ -676,7 +993,7 @@ def speed_traces_efficient(
                 linewidth=0.5,
             )
 
-        selected_trials = plot_df.groupby("times")["speed"].mean().reset_index()
+        selected_trials = plot_df.groupby("times")["speed"].median().reset_index()
         ax[1][collected_label].plot(
             "times", "speed", data=selected_trials, color="black", linewidth=3
         )
@@ -700,11 +1017,11 @@ def speed_traces_efficient(
             linewidth=2,
         )
 
-        # ------------ water depletion or not
+        # ------------ stops on the first site vs on the other sites of the patch (left: first site, right: other sites)
+        is_first_site = trial_summary.site_number == 0
         plot_df = trial_summary.loc[
-            (trial_summary.depleted == collected_label)
-            & (trial_summary.is_choice == 1)
-            & (trial_summary.is_reward == 0)
+            (trial_summary.is_choice == 1)
+            & (~is_first_site if collected_label == 1 else is_first_site)
         ]
         for i, selected_trials in plot_df.groupby("odor_sites"):
             ax[2][collected_label].plot(
@@ -716,18 +1033,18 @@ def speed_traces_efficient(
                 linewidth=0.5,
             )
 
-        selected_trials = plot_df.groupby("times")["speed"].mean().reset_index()
+        selected_trials = plot_df.groupby("times")["speed"].median().reset_index()
         ax[2][collected_label].plot(
             "times", "speed", data=selected_trials, color="black", linewidth=3
         )
 
         if collected_label == 1:
             ax[2][collected_label].set_title(
-                " No reward - depleted", color=colors[collected_label]
+                " Stop, other sites", color=colors[collected_label]
             )
         else:
             ax[2][collected_label].set_title(
-                " No reward - not depleted", color=colors[collected_label]
+                " Stop, first site", color=colors[collected_label]
             )
 
         sns.lineplot(
@@ -740,20 +1057,60 @@ def speed_traces_efficient(
             linewidth=2,
         )
 
-    sns.despine()
-    plt.suptitle(str(mouse) + "_" + str(session) + "_" + patch)
-    plt.tight_layout()
+    # ------------ last row: first site of each patch (engaged part), one plot per odor type
+    for k, bax in enumerate(bottom_ax):
+        bax.set_xlim(window)
+        bax.set_ylim(-10, 80)
+        bax.fill_betweenx(np.arange(-10, 80, 0.1), -2, 0, color="#808080", alpha=0.2, linewidth=0)
+        bax.hlines(8, window[0], window[1], color="black", linewidth=1, linestyles=":")
+        bax.set_xlabel("Time after odor onset (s)")
+        bax.tick_params(labelleft=(k == 0))
+        if k == 0:
+            bax.set_ylabel("Velocity (cm/s)")
+            bax.text(0.98, 0.97, "color = earlier, grey = later patches", transform=bax.transAxes, ha="right", va="top", fontsize=8, color="dimgrey")
+        if not odor_types:
+            bax.set_title("No engaged first sites" if type_col else "No patch_label / odor_label column")
+            continue
+        label = odor_types[k]
+        color = (color_dict_label or {}).get(label, fallback_colors[k % len(fallback_colors)])
+        plot_df = first_sites.loc[first_sites[type_col] == label]
+        # Full color (early) to grey (late): the first trace has the patch color, the last one is grey
+        base = np.array(mcolors.to_rgb(color))
+        dark, light = base, np.array(mcolors.to_rgb("0.75"))
+        trials = list(plot_df.groupby("odor_sites"))  # sorted by odor_sites, i.e. in the order they happened
+        for t, (_, selected_trials) in enumerate(trials):
+            fraction = t / (len(trials) - 1) if len(trials) > 1 else 0
+            bax.plot("times", "speed", data=selected_trials, color=dark + (light - dark) * fraction, alpha=0.9, linewidth=0.8)
+        median_trace = plot_df.groupby("times")["speed"].median().reset_index()
+        bax.plot("times", "speed", data=median_trace, color="black", linewidth=3)
+        bax.set_title(f"{label}\nfirst site, engaged (n={plot_df['odor_sites'].nunique()})", color=color, fontsize=10)
+
+    sns.despine(fig=fig)
+    fig.suptitle(str(mouse) + "_" + str(session) + "_" + patch)
 
     if save != False:
         save.savefig(fig, bbox_inches="tight")
         plt.close(fig)
+
+def order_patch_labels(labels):
+    """Patch labels in plotting order: from odor_90 to odor_0 when the patches are named by reward probability, otherwise as they appear."""
+    labels = list(pd.Series(list(labels)).dropna().unique())
+    if labels and all(re.fullmatch(r'odor_\d+', str(label)) for label in labels):
+        return sorted(labels, key=lambda label: int(str(label).split('_')[1]), reverse=True)
+    return labels
+
 
 def preward_estimates(
     reward_sites,
     minimum_size: int = 2,
     color_dict_label: dict = None,
     save: bool = False,
+    fig=None,
 ):
+    """Per patch: total reward collected, total stops and P(reward) when leaving, one point per patch with the mean and s.e.m.
+    Only the patches where the mouse stopped at least once are included; odor_90 -> odor_0 when the patches are named like that.
+    fig: figure or subfigure to draw in (to put several plots in one page); by default it makes its own figure."""
+    own_fig = fig is None
 
     if color_dict_label is None:
         unique_labels = reward_sites["patch_label"].unique()
@@ -763,107 +1120,46 @@ def preward_estimates(
     summary = reward_sites.groupby(["patch_number", "patch_label"]).agg(
         {
             "is_reward": "sum",
+            "is_choice": "sum",
             "site_number": "count",
             "reward_probability": "min",
         }
     )
 
-    summary = summary.loc[summary.site_number > minimum_size]
+    summary = summary.loc[(summary.site_number > minimum_size) & (summary.is_choice >= 1)]  # patches with at least one stop
+    summary = summary.rename(columns={"site_number": "sites_travelled"})
+    summary["total_stops"] = summary["is_choice"]
     summary.reset_index(inplace=True)
+    order = order_patch_labels(summary.patch_label)
 
-    fig = plt.figure(figsize=(12, 5))
-    ax = plt.subplot(1, 3, 1)
-    sns.boxplot(
-        x="patch_label",
-        y="is_reward",
-        hue="patch_label",
-        order = summary.patch_label.unique(),
-        palette=color_dict_label,
-        data=summary,
-        showfliers=False,
-        ax=ax,
-    )
-    sns.stripplot(
-        x="patch_label",
-        y="is_reward",
-        hue="patch_label",
-        palette=["black", "black", "black"],
-        data=summary,
-        ax=ax,
-        order=summary.patch_label.unique(),
-        linewidth=0.2,
-        edgecolor="black",
-        jitter=0.25,
-    )
-    plt.xlabel("Odor")
-    plt.ylabel("Total reward \n collected")
-    plt.xticks(rotation=45)
-    plt.xlabel("Initial P(reward)")
-    ax.get_legend().remove()
-    
-    ax = plt.subplot(1, 3, 2)
-    sns.boxplot(
-        x="patch_label",
-        y="site_number",
-        hue="patch_label",
-        palette=color_dict_label,
-        order=summary.patch_label.unique(),
-        data=summary,
-        showfliers=False,
-        ax=ax,
-    )
-    sns.stripplot(
-        x="patch_label",
-        y="site_number",
-        hue="patch_label",
-        palette=["black", "black", "black"],
-        data=summary,
-        order=summary.patch_label.unique(),
-        ax=ax,
-        linewidth=0.2,
-        edgecolor="black",
-        legend=False,
-        jitter=0.25,
-    )
+    if own_fig:
+        fig = plt.figure(figsize=(12, 5))
+    rng = np.random.default_rng(0)
+    for k, (column, ylabel) in enumerate([
+        ("is_reward", "Total reward collected"),
+        ("total_stops", "Total stops"),
+        ("reward_probability", "P(reward) when leaving"),
+    ]):
+        ax = fig.add_subplot(1, 3, k + 1)
+        for x, label in enumerate(order):
+            values = summary.loc[summary.patch_label == label, column].dropna().values.astype(float)
+            if len(values) == 0:
+                continue
+            color = color_dict_label.get(label, "grey")
+            ax.scatter(x + rng.uniform(-0.25, 0.25, len(values)), values, s=18, color=color, alpha=0.45,
+                       edgecolor="none", zorder=1)
+            sem = values.std(ddof=1) / np.sqrt(len(values)) if len(values) > 1 else 0
+            ax.errorbar(x, values.mean(), yerr=sem, fmt="o", color=color, markersize=9, markeredgecolor="black",
+                        markeredgewidth=1.2, ecolor="black", elinewidth=2, capsize=5, zorder=3)
+        ax.set_xticks(range(len(order)))
+        ax.set_xticklabels(order, rotation=45)
+        ax.set_xlim(-0.6, len(order) - 0.4)
+        ax.set_ylabel(ylabel)
+        ax.set_xlabel("Initial P(reward)")
 
-    plt.xlabel("Odor")
-    plt.ylabel("Total stops")
-    plt.xticks(rotation=45)
-    plt.xlabel("Initial P(reward)")
-    ax.get_legend().remove()
-    
-    ax = plt.subplot(1, 3, 3)
-    sns.boxplot(
-        x="patch_label",
-        y="reward_probability",
-        hue="patch_label",
-        palette=color_dict_label,
-        order=summary.patch_label.unique(),
-        data=summary,
-        showfliers=False,
-        ax=ax,
-    )
-    sns.stripplot(
-        x="patch_label",
-        y="reward_probability",
-        hue="patch_label",
-        palette=["black", "black", "black"],
-        data=summary,
-        ax=ax,
-        order=summary.patch_label.unique(),
-        linewidth=0.2,
-        edgecolor="black",
-        legend=False,
-        jitter=0.25,
-    )
-
-    plt.xlabel("Odor")
-    plt.xticks(rotation=45)
-    plt.ylabel("P(reward) when leaving")
-    plt.xlabel("Initial P(reward)")
-    ax.get_legend().remove()
-
-    sns.despine()
+    sns.despine(fig=fig)
+    if not own_fig:
+        return
     plt.tight_layout()
 
     if save != False:
@@ -974,14 +1270,22 @@ def velocity_traces_odor_entry(
 
 def summary_withinsession_values(reward_sites, 
                                  color_dict_label: dict = None, 
-                                 save=None):
+                                 save=None,
+                                 fig=None,
+                                 show_disengagement: bool = True):
+    # fig: figure or subfigure to draw in (several plots in one page); by default it makes its own figure
+    # show_disengagement: dashed line where the engaged part of the session ends (needs the 'engaged' column of reward_sites)
+    own_fig = fig is None
 
     if color_dict_label is None:
         unique_labels = reward_sites["patch_label"].unique()
         _color_pool = cycle([color1, color2, color3, color4, color5, color6, color7, color8, color9])
         color_dict_label = {label: next(_color_pool) for label in unique_labels}
 
-    fig, ax = plt.subplots(3,2,figsize=(16,10), sharex=True)
+    if own_fig:
+        fig, ax = plt.subplots(3,2,figsize=(16,10), sharex=True)
+    else:
+        ax = fig.subplots(3, 2, sharex=True)
 
     df = reward_sites.groupby(['patch_number', 'patch_label']).agg({'reward_probability':'min','site_number':'max', "is_choice": 'sum', 'is_reward': 'sum', 'consecutive_rewards': 'max', 'cumulative_failures': 'max', 'consecutive_failures': 'max'}).reset_index()
 
@@ -1011,8 +1315,22 @@ def summary_withinsession_values(reward_sites,
     ax[2][0].set_xlabel('Patch number')
     ax[2][1].set_xlabel('Patch number')
 
+    # Inferred disengagement: the line goes between the last engaged patch and the first patch of the disengaged streak
+    if show_disengagement and 'engaged' in reward_sites.columns:
+        engaged = reward_sites.groupby('patch_number')['engaged'].first().astype(bool)
+        if (~engaged).any():
+            engaged_patches = engaged.index[engaged]
+            line_x = (engaged_patches.max() if len(engaged_patches) else engaged.index.min() - 1) + 0.5
+            for k, row_axes in enumerate(ax):
+                for axis in row_axes:
+                    axis.axvline(line_x, color='black', linestyle='--', linewidth=1.2, zorder=0)
+            ax[0][0].text(line_x, 1.0, ' inferred disengagement', transform=ax[0][0].get_xaxis_transform(),
+                          ha='left', va='top', fontsize=9)
+
+    sns.despine(fig=fig)
+    if not own_fig:
+        return
     plt.tight_layout()
-    sns.despine()
     if save:
         save.savefig(fig)
         plt.close(fig)
@@ -1251,8 +1569,18 @@ def raster_with_velocity(
     with_velocity: bool = True,
     with_licks: bool = True,
     with_odor_triggers: bool = True,
-    barplots: bool = True
+    barplots: bool = True,
+    paper_style: bool = False,
+    forced_reward_times=None,
+    velocity_linewidth: float = 0.5,  # velocity trace width in paper style
+    disengagement_patch: float = None,
 ):
+    """
+    paper_style: velocity is clipped to its 1-99 % range and drawn inside its own patch row (as in the
+        aind-vr-foraging paper raster), and tone / reward use the paper's circle markers.
+    forced_reward_times: 1-D array of ForceGiveReward times (s, same clock as patch_onset); drawn as stars in the patch row they fall in.
+    disengagement_patch: patch-number position (e.g. last engaged patch + 0.5) of a dashed horizontal line for the inferred disengagement.
+    """
             
     _color_pool = cycle([color1, color2, color3, color4, color5, color6, color7, color8, color9])    
     if color_dict_label is None:
@@ -1289,12 +1617,59 @@ def raster_with_velocity(
     n_patches = active_site.patch_number.nunique()
     n_max_stops = active_site.site_number.max() + 1
     fig, ax1 = plt.subplots(figsize=(15+ n_max_stops/2, n_patches/2))
-    ax2 = ax1.twinx()
+    if not paper_style:
+        ax2 = ax1.twinx()
 
     velocity_clean = trial_summary['speed'].dropna()
     max_speed = np.quantile(velocity_clean, 0.99)
+    min_speed = np.quantile(velocity_clean, 0.01)  # can be negative (paper style)
     
     print('Max speed for y-axis limit:', max_speed)
+
+    if paper_style:
+        tone_kw = dict(color='#d42327', marker='o', edgecolor='none', s=n_patches*0.2, alpha=1)
+        reward_kw = dict(color='#b3cde4', marker='o', edgecolor='#0e4b81', linewidth=0.4, s=n_patches*0.2, alpha=1)
+    else:
+        tone_kw = dict(color='red', marker='s', s=n_patches*0.2, edgecolor='black', linewidth=0.5, alpha=0.9)
+        reward_kw = dict(color='blue', marker='o', s=n_patches*0.2, edgecolor='black', linewidth=0.5, alpha=0.9)
+    tone_kw = {"zorder": 5, "label": "Tone", **tone_kw}
+    reward_kw = {"zorder": 5, "label": "Reward", **reward_kw}
+
+    # Patch label markers (paper style): color = patch type (all the delayed patches share one color, same for single / null),
+    # shape = variant of the patch label (set1, set2, ...); every label gets its own legend entry
+    # patches named by reward probability keep a fixed pairing: odor_90 -> color1, odor_60 -> color2, odor_0 -> color3
+    patch_type_colors = {'delayed': '#1b9e77', 'single': '#d95f02', 'null': '#7570b3', 'double': '#e7298a',
+                         'odor_90': color1, 'odor_60': color2, 'odor_0': color3}
+    variant_markers = ['s', '^', 'D', 'o', 'v', 'P', 'X', 'h']
+    def patch_marker_style(label):
+        label = str(label)
+        if 'delayed' in label:
+            patch_type = 'delayed'
+        elif 'single' in label:
+            patch_type = 'single'
+        elif 'no_reward' in label or 'noreward' in label or 'null' in label:
+            patch_type = 'null'
+        elif 'double' in label:
+            patch_type = 'double'
+        else:
+            patch_type = label  # unknown patch types keep their own color
+        if patch_type not in patch_type_colors:
+            patch_type_colors[patch_type] = next(_color_pool)
+        variant = re.search(r'(\d+)$', label.split('set')[-1]) if 'set' in label else None
+        variant = int(variant.group(1)) - 1 if variant else 0
+        return patch_type_colors[patch_type], variant_markers[variant % len(variant_markers)]
+
+    # Forced rewards: one star per ForceGiveReward, in the row of the patch it happened in (time relative to patch onset)
+    if forced_reward_times is not None and len(forced_reward_times) > 0:
+        forced_reward_times = np.sort(np.asarray(forced_reward_times, dtype=float))
+        for _, prow in test_df.iterrows():
+            ref = float(prow['patch_onset'])
+            lo = np.searchsorted(forced_reward_times, ref + float(prow['time_since_entry']), side='left')
+            hi = np.searchsorted(forced_reward_times, ref + float(prow['exit_epoch']), side='right')
+            if hi > lo:
+                rel = forced_reward_times[lo:hi] - ref
+                ax1.scatter(rel, np.full(len(rel), prow['patch_number']), color='gold', marker='*', s=n_patches*5,
+                            edgecolor='black', linewidth=0.5, zorder=7, label='Forced reward')
     for index, row in active_site.iterrows():
         if row['label'] == 'InterPatch':
             color = '#b3b3b3'
@@ -1305,17 +1680,19 @@ def raster_with_velocity(
             
         if row['label'] == 'OdorSite':
             if row['site_number'] == 0:
-                ax1.scatter(0, row.patch_number, color=color_dict_label[row.patch_label], marker='s', s=60, edgecolor='black', linewidth=0.0)
+                if paper_style:
+                    patch_color, patch_marker = patch_marker_style(row.patch_label)
+                    ax1.scatter(0, row.patch_number, color=patch_color, marker=patch_marker, s=60, edgecolor='black', linewidth=0.3,
+                                zorder=6, label=str(row.patch_label))
+                else:
+                    ax1.scatter(0, row.patch_number, color=color_dict_label[row.patch_label], marker='s', s=60, edgecolor='black', linewidth=0.0)
             if row["is_reward"] == 1 and row["is_choice"] == True:
                 color = "steelblue"
-                ax1.scatter(row.choice_cue_time - row.patch_onset, row.patch_number,
-                color='red', marker='s', s=n_patches*0.2, zorder=5, edgecolor='black', linewidth=0.5, alpha=0.9, label='Tone')
-                ax1.scatter(row.reward_onset_time - row.patch_onset, row.patch_number,
-                color='blue', marker='o', s=n_patches*0.2, zorder=5, edgecolor='black', linewidth=0.5, alpha=0.9, label='Reward')
+                ax1.scatter(row.choice_cue_time - row.patch_onset, row.patch_number, **tone_kw)
+                ax1.scatter(row.reward_onset_time - row.patch_onset, row.patch_number, **reward_kw)
             elif row["is_reward"] == 0 and row["is_choice"] == True:
                 color = "pink"
-                ax1.scatter(row.choice_cue_time - row.patch_onset, row.patch_number,
-                color='red', marker='s', s=n_patches*0.2, zorder=5, edgecolor='black', linewidth=0.5, alpha=0.9, label='Tone')
+                ax1.scatter(row.choice_cue_time - row.patch_onset, row.patch_number, **tone_kw)
             else:
                 color = 'yellow'
                 
@@ -1326,9 +1703,15 @@ def raster_with_velocity(
         if with_velocity:
             if row['time_since_entry'] < 0:
                 current_trial = trial_summary[trial_summary['patch_number'] == row['patch_number']]
-                ax2.plot(current_trial['times'], current_trial['speed'] + (max_speed * (row['patch_number'])) + max_speed / 1.8,
-                        color='black', linewidth=0.8, alpha=0.8)
-                ax2.set_ylim(0, max_speed * (active_site['patch_number'].max() + 2))
+                if paper_style:
+                    # clipped to its 1-99 % range and kept inside the patch row (bottom of the row = min speed)
+                    vel = current_trial['speed'].clip(lower=min_speed, upper=max_speed)
+                    ax1.plot(current_trial['times'], row['patch_number'] - 0.5 + (vel - min_speed) / (max_speed - min_speed),
+                            color='black', alpha=0.8, zorder=3, linewidth=velocity_linewidth)
+                else:
+                    ax2.plot(current_trial['times'], current_trial['speed'] + (max_speed * (row['patch_number'])) + max_speed / 1.8,
+                            color='black', linewidth=0.8, alpha=0.8)
+                    ax2.set_ylim(0, max_speed * (active_site['patch_number'].max() + 2))
                 
         if with_licks:
             if row['time_since_entry'] < 0:
@@ -1350,6 +1733,10 @@ def raster_with_velocity(
     ax1.set_ylabel("Patch number")
     sns.despine()
     ax1.set_ylim(-1, max(active_site.patch_number) + 1)
+    if disengagement_patch is not None:
+        ax1.axhline(disengagement_patch, color='black', linestyle='--', linewidth=1.2, zorder=8)
+        ax1.text(0.005, disengagement_patch, ' inferred disengagement', transform=ax1.get_yaxis_transform(),
+                 ha='left', va='bottom', fontsize=9)
     
     if active_site.groupby('patch_number').time_since_entry.min().min() < -50:
         time_left = -50
@@ -1565,49 +1952,54 @@ def pstay_site_number(reward_sites, config, save=False, summary: bool = False):
 
 
 def length_distributions(
-    active_site: pd.DataFrame, data, delay: bool = False, save=False
+    active_site: pd.DataFrame, data, delay: bool = False, save=False, max_delay: float = 2.0, fig=None
 ):
+    """Histograms of the gap, inter-patch and (optionally) reward delay.
+    Each reward (GiveReward) is paired with the closest earlier choice (ChoiceFeedback); rewards without an earlier choice
+    (e.g. given by hand) or with a delay outside [0, max_delay] s are left out, and the number left out is written in the title."""
 
-    def larger_value(value1, value2):
-        if value1 < value2:
-            return value1
-        else:
-            return value2
+    def histogram(ax, values, title, xlabel, **kwargs):
+        values = np.asarray(values, dtype=float)
+        values = values[np.isfinite(values)]
+        ax.set_title(title)
+        ax.set_xlabel(xlabel)
+        if len(values) == 0:
+            ax.text(0.5, 0.5, "No data", ha="center", va="center", transform=ax.transAxes)
+            return
+        counts = ax.hist(values, bins=20, color="black", **kwargs)[0]
+        ax.vlines(np.median(values), 0, max(counts), color="red", linewidth=2)
 
-    fig, ax = plt.subplots(1, 3, figsize=(12, 4))
+    own_fig = fig is None  # fig: figure or subfigure to draw in (several plots in one page)
+    if own_fig:
+        fig, ax = plt.subplots(1, 3, figsize=(12, 4))
+    else:
+        ax = fig.subplots(1, 3)
     if "Gap" in active_site["label"].values:
         gap_size = active_site.loc[active_site["label"] == "Gap"].length.values
     else:
         gap_size = active_site.loc[active_site["label"] == "InterSite"].length.values
-    # print('Gap: ', np.round(np.mean(gap_size),3))
-    x = ax[0].hist(gap_size, bins=20, color="black")
-    ax[0].vlines(np.mean(gap_size), 0, max(x[0]), color="red", linewidth=2)
-    ax[0].set_title("Gap")
-    ax[0].set_xlabel("Distance (mm)")
+    histogram(ax[0], gap_size, "Gap", "Distance (mm)")
 
     intersite_size = active_site.loc[active_site["label"] == "InterPatch"].length.values
-    # print('InterPatch: ', np.round(np.mean(intersite_size),3))
-    x = ax[1].hist(intersite_size, bins=20, color="black")
-    ax[1].vlines(np.mean(intersite_size), 0, max(x[0]), color="red", linewidth=2)
-    ax[1].set_title("InterPatch")
-    ax[1].set_xlabel("Distance (mm)")
+    histogram(ax[1], intersite_size, "InterPatch", "Distance (mm)")
 
     if delay == True:
-        waitReward = data["software_events"].streams.ChoiceFeedback.data.index
-        waitLick = data["software_events"].streams.GiveReward.data.index
-        if len(waitLick) == len(waitReward):
-            delay = waitLick - waitReward
-        else:
-            result = larger_value(len(waitLick), len(waitReward))
-            delay = waitLick[:result] - waitReward[:result]
+        streams = data["software_events"].streams
+        choice_times = np.sort(streams.ChoiceFeedback.data.index.values.astype(float))
+        reward_times = np.sort(streams.GiveReward.data.index.values.astype(float))
+        delays = np.full(len(reward_times), np.nan)
+        if len(choice_times):
+            previous = np.searchsorted(choice_times, reward_times, side="right") - 1
+            has_choice = previous >= 0
+            delays[has_choice] = reward_times[has_choice] - choice_times[previous[has_choice]]
+        valid = (delays >= 0) & (delays <= max_delay)
+        n_left_out = int(len(delays) - valid.sum())
+        title = "Delay" if n_left_out == 0 else f"Delay ({n_left_out} of {len(delays)} left out)"
+        histogram(ax[2], delays[valid], title, "Time (s)", range=(0, max_delay))
 
-        # print('Delay: ', np.round(np.mean(delay),3))
-        x = ax[2].hist(delay, bins=20, range=(0, 2), color="black")
-        ax[2].vlines(np.median(delay), 0, max(x[0]), color="red", linewidth=2)
-        ax[2].set_title("Delay")
-        ax[2].set_xlabel("Time (s)")
-
-    sns.despine()
+    sns.despine(fig=fig)
+    if not own_fig:
+        return
 
     if save != False:
         save.savefig(fig)
@@ -1742,8 +2134,12 @@ def raster_plot(x_start, pdf):
     pdf.savefig(fig, bbox_inches="tight")
     plt.close(fig)
 
-def update_values(reward_sites, save = False):
-    fig, ax = plt.subplots(3,1, figsize=(10,10), sharex=True)
+def update_values(reward_sites, save = False, fig=None):
+    own_fig = fig is None  # fig: figure or subfigure to draw in (several plots in one page)
+    if own_fig:
+        fig, ax = plt.subplots(3,1, figsize=(10,10), sharex=True)
+    else:
+        ax = fig.subplots(3, 1, sharex=True)
     try:
         sns.lineplot(data=reward_sites, x='odor_sites', y='velocity_threshold_cms', color='black', ax=ax[0])
         ax[0].set_ylabel('Velocity \n threshold (cm/s)')
@@ -1763,7 +2159,9 @@ def update_values(reward_sites, save = False):
     except:
         pass
     
-    sns.despine()
+    sns.despine(fig=fig)
+    if not own_fig:
+        return
     plt.tight_layout()
     
     if save:
