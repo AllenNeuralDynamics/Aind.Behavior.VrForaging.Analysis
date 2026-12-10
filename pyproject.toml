@@ -25,7 +25,9 @@ dependencies = [
   "scikit-learn",
   "scipy",
   "statsmodels",
-  "opencv-python"
+  "opencv-python",
+  "plotly",
+  "pyarrow<21"
 ]
 
 [project.optional-dependencies]
